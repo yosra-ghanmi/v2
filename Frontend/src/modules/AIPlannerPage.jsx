@@ -1,89 +1,48 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Bot, Sparkles, UserRound } from 'lucide-react'
 import { Button, Input, Panel, Select } from '../components/ui'
+import { generateAIItinerary } from '../services/erpApi'
 
 const formatCurrency = (value) => `$${Math.round(value).toLocaleString()}`
 
-const buildMockItinerary = ({ destination, budget, dates, preference }) => {
-  const dayCount = Math.max(3, Math.min(10, Number(dates) || 5))
-  const dailyBase = Number(budget || 1500) / dayCount
-  const mood = {
-    luxury: ['Rooftop dining', 'Private guide', '5-star spa'],
-    adventure: ['Hiking tour', 'ATV off-road', 'Sunrise trek'],
-    family: ['Theme park day', 'Aquarium visit', 'Cooking class'],
-    culture: ['Museum route', 'Historic walk', 'Local market'],
-  }
-
-  const days = Array.from({ length: dayCount }).map((_, index) => ({
-    day: index + 1,
-    title: `Day ${index + 1} in ${destination}`,
-    activities: [
-      `Morning: ${mood[preference]?.[index % 3] ?? 'City exploration'}`,
-      'Afternoon: Signature attraction visit',
-      'Evening: Local cuisine and leisure',
-    ],
-    estimatedCost: Math.round(dailyBase),
-  }))
-
-  return {
-    summary: `A ${dayCount}-day ${preference} itinerary for ${destination}, optimized around a budget of ${formatCurrency(budget || 1500)}.`,
-    hotelSuggestions: ['Azure Bay Hotel', 'The Atlas Residence', 'City View Boutique'],
-    attractions: ['Old Town district', 'Main cultural museum', 'Panoramic viewpoint', 'Local artisan market'],
-    costBreakdown: {
-      accommodation: Math.round((budget || 1500) * 0.45),
-      transport: Math.round((budget || 1500) * 0.2),
-      activities: Math.round((budget || 1500) * 0.22),
-      food: Math.round((budget || 1500) * 0.13),
-    },
-    days,
-  }
-}
-
-async function generateWithOpenAI(prompt, apiKey) {
-  const response = await fetch('https://api.openai.com/v1/responses', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: 'gpt-4.1-mini',
-      input: prompt,
-      text: { format: { type: 'text' } },
-    }),
-  })
-
-  if (!response.ok) {
-    throw new Error('Failed to generate itinerary from AI provider')
-  }
-
-  const data = await response.json()
-  return data.output_text || 'No itinerary generated'
-}
-
 export function AIPlannerPage({ onSaveAsTrip, onConvertToBooking, clients }) {
-  const [form, setForm] = useState({ destination: 'Bali', budget: 2500, dates: 5, preference: 'adventure' })
+  const [form, setForm] = useState({ destination: 'Bali', budget: 2500, dates: 5, preference: 'adventure', clientId: clients[0]?.id ?? '' })
   const [chat, setChat] = useState([{ id: 1, role: 'assistant', content: 'Share destination, budget, days, and style. I can generate a full itinerary.' }])
   const [itinerary, setItinerary] = useState(null)
   const [busy, setBusy] = useState(false)
-  const [liveApi, setLiveApi] = useState(false)
-  const apiKey = import.meta.env.VITE_OPENAI_API_KEY
+  const [error, setError] = useState(null)
 
-  const prompt = useMemo(() => {
-    return `Generate a detailed travel itinerary for ${form.destination} within ${formatCurrency(form.budget)} for ${form.dates} days. Preferences: ${form.preference}. Output day-by-day activities, 3 hotel suggestions, top attractions, and estimated costs.`
-  }, [form])
+  useEffect(() => {
+    if (clients.length > 0 && !form.clientId) {
+      setForm(prev => ({ ...prev, clientId: clients[0].id }))
+    }
+  }, [clients])
 
   const generate = async () => {
     setBusy(true)
-    setChat((prev) => [...prev, { id: Date.now(), role: 'user', content: prompt }])
+    setError(null)
+    const userMsg = `Generate a ${form.dates}-day ${form.preference} itinerary for ${form.destination} with a budget of ${formatCurrency(form.budget)}.`
+    setChat((prev) => [...prev, { id: Date.now(), role: 'user', content: userMsg }])
+    
     try {
-      if (liveApi && apiKey) {
-        const content = await generateWithOpenAI(prompt, apiKey)
-        setChat((prev) => [...prev, { id: Date.now() + 1, role: 'assistant', content }])
+      const selectedClient = clients.find(c => c.id === form.clientId) || clients[0]
+      
+      const payload = {
+        client: selectedClient,
+        reservation: { reservationNo: `AI-${Date.now()}`, status: 'Draft' },
+        services: [], // Could fetch relevant services from BC based on destination
+        days: form.dates,
+        budget: form.budget,
+        theme: form.preference,
+        preferences: `Destination: ${form.destination}`
       }
-      const generated = buildMockItinerary(form)
-      setItinerary(generated)
-      setChat((prev) => [...prev, { id: Date.now() + 2, role: 'assistant', content: generated.summary }])
+
+      const result = await generateAIItinerary(payload)
+      setItinerary(result)
+      setChat((prev) => [...prev, { id: Date.now() + 2, role: 'assistant', content: result.summary || "Here is your custom itinerary." }])
+    } catch (err) {
+      setError(err.message)
+      setChat((prev) => [...prev, { id: Date.now() + 2, role: 'assistant', content: `Error: ${err.message}` }])
     } finally {
       setBusy(false)
     }
@@ -93,6 +52,10 @@ export function AIPlannerPage({ onSaveAsTrip, onConvertToBooking, clients }) {
     <div className="grid gap-6 xl:grid-cols-3">
       <Panel title="Itinerary Input">
         <div className="space-y-3">
+          <Select value={form.clientId} onChange={(e) => setForm((prev) => ({ ...prev, clientId: e.target.value }))}>
+            <option value="">Select client</option>
+            {clients.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </Select>
           <Input value={form.destination} onChange={(e) => setForm((prev) => ({ ...prev, destination: e.target.value }))} placeholder="Destination" />
           <Input type="number" value={form.budget} onChange={(e) => setForm((prev) => ({ ...prev, budget: Number(e.target.value) }))} placeholder="Budget" />
           <Input type="number" value={form.dates} onChange={(e) => setForm((prev) => ({ ...prev, dates: Number(e.target.value) }))} placeholder="Days" />
@@ -102,12 +65,8 @@ export function AIPlannerPage({ onSaveAsTrip, onConvertToBooking, clients }) {
             <option value="family">Family</option>
             <option value="culture">Culture</option>
           </Select>
-          <label className="flex items-center gap-2 text-xs text-slate-500">
-            <input type="checkbox" checked={liveApi && Boolean(apiKey)} onChange={(e) => setLiveApi(e.target.checked)} />
-            Use live AI API {apiKey ? '' : '(add VITE_OPENAI_API_KEY to enable)'}
-          </label>
-          <Button onClick={generate} className="w-full" disabled={busy}>{busy ? 'Generating...' : 'Generate Plan'}</Button>
-          <Button variant="ghost" onClick={generate} className="w-full">Regenerate Plan</Button>
+          {error && <p className="text-xs text-rose-500">{error}</p>}
+          <Button onClick={generate} className="w-full" disabled={busy || !form.clientId}>{busy ? 'Generating...' : 'Generate Plan'}</Button>
         </div>
       </Panel>
 
@@ -134,19 +93,18 @@ export function AIPlannerPage({ onSaveAsTrip, onConvertToBooking, clients }) {
               <p className="font-medium text-slate-800 dark:text-slate-100">{itinerary.summary}</p>
             </div>
             <div>
-              <p className="mb-2 font-medium">Hotels</p>
-              <ul className="space-y-1">
-                {itinerary.hotelSuggestions.map((hotel) => <li key={hotel}>• {hotel}</li>)}
-              </ul>
-            </div>
-            <div>
               <p className="mb-2 font-medium">Daily Plan</p>
-              <div className="max-h-40 space-y-2 overflow-auto">
+              <div className="max-h-60 space-y-2 overflow-auto">
                 {itinerary.days.map((day) => (
                   <div key={day.day} className="rounded-lg border border-slate-200 p-2 dark:border-slate-700">
-                    <p className="font-medium">{day.title} ({formatCurrency(day.estimatedCost)})</p>
+                    <p className="font-medium">Day {day.day}: {day.theme}</p>
                     <ul className="text-xs">
-                      {day.activities.map((item) => <li key={item}>• {item}</li>)}
+                      {day.items.map((item, idx) => (
+                        <li key={idx} className="mt-1 border-t border-slate-100 pt-1 first:mt-0 first:border-0 dark:border-slate-800">
+                          <span className="font-semibold text-brand-600 dark:text-brand-400">{item.time}</span> - {item.title}
+                          <p className="text-[10px] text-slate-500">{item.description}</p>
+                        </li>
+                      ))}
                     </ul>
                   </div>
                 ))}
@@ -154,9 +112,9 @@ export function AIPlannerPage({ onSaveAsTrip, onConvertToBooking, clients }) {
             </div>
             <div className="grid gap-2 md:grid-cols-2">
               <Button variant="success" onClick={() => onSaveAsTrip(itinerary, form)}>Save as Trip</Button>
-              <Button onClick={() => onConvertToBooking(itinerary, form, clients[0]?.id)}>Convert to Booking</Button>
+              <Button onClick={() => onConvertToBooking(itinerary, form, form.clientId)}>Convert to Booking</Button>
             </div>
-            <p className="text-xs text-slate-500"><Sparkles className="mr-1 inline h-3 w-3" />Itinerary remains editable through input updates and regenerate.</p>
+            <p className="text-xs text-slate-500"><Sparkles className="mr-1 inline h-3 w-3" />Itinerary generated from real Business Central data via AI.</p>
           </div>
         )}
       </Panel>

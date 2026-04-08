@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, useCallback } from 'react'
 import { Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { Layout } from './components/layout'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { useAuth } from './context/authCore'
-import { activityFeed, agencies, aiUsageLogs, initialBookings, initialClients, initialPayments, initialServiceUsage, initialServices, initialTrips, revenueSeries } from './data/mockData'
+import { fetchClients, fetchBookings, fetchServices } from './services/erpApi'
+import { activityFeed, agencies, aiUsageLogs, revenueSeries } from './data/mockData'
 import { defaultModuleByRole, modulesByRole } from './data/modules'
 import { DashboardPage } from './modules/DashboardPage'
 import { ClientsPage } from './modules/ClientsPage'
@@ -30,13 +31,14 @@ function AppWorkspace() {
   const { moduleKey } = useParams()
   const [language, setLanguage] = useState('en')
   const [darkMode, setDarkMode] = useState(false)
-  const [clients, setClients] = useState(initialClients)
-  const [bookings, setBookings] = useState(initialBookings)
-  const [trips, setTrips] = useState(initialTrips)
-  const [payments] = useState(initialPayments)
-  const [services, setServices] = useState(initialServices)
-  const [serviceUsage, setServiceUsage] = useState(initialServiceUsage)
+  const [clients, setClients] = useState([])
+  const [bookings, setBookings] = useState([])
+  const [trips, setTrips] = useState([])
+  const [payments, setPayments] = useState([])
+  const [services, setServices] = useState([])
+  const [serviceUsage, setServiceUsage] = useState([])
   const [tenantAgencies, setTenantAgencies] = useState(agencies)
+  const [isLoading, setIsLoading] = useState(true)
   const [settings, setSettings] = useState({
     trialDays: 14,
     aiRateLimit: 120,
@@ -46,10 +48,34 @@ function AppWorkspace() {
     strictTenantIsolation: true,
   })
   const [notifications, setNotifications] = useState([
-    'New inquiry from website',
-    'Pending payment for BK-9002',
-    'Trip seats low for Japan Golden Route',
+    'Connected to Business Central',
   ])
+
+  const loadData = useCallback(async () => {
+    try {
+      setIsLoading(true)
+      const [cData, bData, sData] = await Promise.all([
+        fetchClients(1, 100),
+        fetchBookings(1, 100),
+        fetchServices(1, 100)
+      ])
+      
+      setClients(cData || [])
+      setBookings(bData || [])
+      setServices(sData || [])
+    } catch (err) {
+      console.error("Failed to load global data from BC:", err)
+    } finally {
+      setIsLoading(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    const token = localStorage.getItem('token')
+    if (sessionUser && token) {
+      loadData()
+    }
+  }, [sessionUser, loadData])
 
   const availableModules = useMemo(() => modulesByRole[role] ?? [], [role])
   const resolvedModuleKey = availableModules.some((module) => module.key === moduleKey)
@@ -67,15 +93,17 @@ function AppWorkspace() {
 
   const scopeByAgency = (rows) => {
     if (!rows || !Array.isArray(rows)) return []
-    return role === 'super_admin' ? rows : rows.filter((row) => row.agency_id === agencyId)
+    if (role === 'super_admin') return rows
+    // If the data doesn't have agency_id, we show it for now (useful for single-tenant BC setups)
+    return rows.filter((row) => !row.agency_id || row.agency_id === agencyId)
   }
 
-  const scopedClients = scopeByAgency(clients)
-  const scopedBookings = scopeByAgency(bookings)
-  const scopedTrips = scopeByAgency(trips)
-  const scopedPayments = scopeByAgency(payments)
-  const scopedServices = scopeByAgency(services)
-  const scopedServiceUsage = scopeByAgency(serviceUsage)
+  const scopedClients = useMemo(() => scopeByAgency(clients), [clients, role, agencyId])
+  const scopedBookings = useMemo(() => scopeByAgency(bookings), [bookings, role, agencyId])
+  const scopedTrips = useMemo(() => scopeByAgency(trips), [trips, role, agencyId])
+  const scopedPayments = useMemo(() => scopeByAgency(payments), [payments, role, agencyId])
+  const scopedServices = useMemo(() => scopeByAgency(services), [services, role, agencyId])
+  const scopedServiceUsage = useMemo(() => scopeByAgency(serviceUsage), [serviceUsage, role, agencyId])
 
   const saveAiAsTrip = (itinerary, form) => {
     if (!agencyId) return
@@ -145,6 +173,8 @@ function AppWorkspace() {
   }
 
   const renderModule = () => {
+    if (isLoading) return <div className="flex h-full items-center justify-center">Loading from Business Central...</div>
+
     if (resolvedModuleKey === 'platform_overview') return <PlatformOverviewPage agencies={tenantAgencies} users={users} bookings={bookings} payments={payments} aiLogs={aiUsageLogs} />
     if (resolvedModuleKey === 'manage_agencies') return <ManageAgenciesPage agencies={tenantAgencies} users={users} bookings={bookings} onToggleSubscription={toggleAgencySubscription} onAddAgency={handleAddAgency} onEditAgency={editAgency} onImpersonate={impersonateAsAgency} />
     if (resolvedModuleKey === 'ai_usage_logs') return <AIUsageLogsPage logs={aiUsageLogs} agencies={tenantAgencies} />

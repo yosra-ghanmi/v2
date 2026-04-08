@@ -17,6 +17,11 @@ Client Information:
 - Name: {req.client.name}
 - Preferences: {req.client.preferences or 'None specified'}
 
+Itinerary Constraints:
+- Budget: {req.budget or 'Not specified'}
+- Duration: {days} days
+- Theme: {req.theme or 'General Adventure'}
+
 Reservation Details:
 - Reservation No: {req.reservation.reservation_no}
 - Status: {req.reservation.status or 'Unknown'}
@@ -35,7 +40,7 @@ Booked Services:
 
     prompt += f"""
 Requirements:
-1. Create a {days}-day itinerary incorporating the booked services.
+1. Create a {days}-day itinerary incorporating the booked services and matching the budget/theme.
 2. Add logical morning, afternoon, and evening activities.
 3. Include estimated times for each activity.
 4. Provide travel tips and local recommendations.

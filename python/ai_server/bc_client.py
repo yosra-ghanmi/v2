@@ -1,169 +1,196 @@
 import os
-from typing import Dict, List, Optional
-from urllib.parse import quote
+import time
+from typing import Dict, List, Optional, Any
+from urllib.parse import quote, urlencode
 import requests
 from requests.auth import HTTPBasicAuth
+from dotenv import load_dotenv
+
+load_dotenv()
+
 try:
-    from requests_ntlm import HttpNtlmAuth  # type: ignore
-except Exception:
-    HttpNtlmAuth = None  # type: ignore
+    from requests_negotiate_sspi import HttpNegotiateAuth
+except ImportError:
+    HttpNegotiateAuth = None
 
-
-from requests_negotiate_sspi import HttpNegotiateAuth
-
-
-def get_azure_ad_token(tenant_id: str, client_id: str, client_secret: str, scope: str) -> str:
-    token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
-    data = {
-        "grant_type": "client_credentials",
-        "client_id": client_id,
-        "client_secret": client_secret,
-        "scope": scope,
-    }
-    response = requests.post(token_url, data=data, timeout=20)
-    response.raise_for_status()
-    return response.json().get("access_token", "")
-
+try:
+    from requests_ntlm import HttpNtlmAuth
+except ImportError:
+    HttpNtlmAuth = None
 
 def _normalize_odata_root(base_url: str) -> str:
     normalized = base_url.rstrip("/")
     if "/odatav4" in normalized.lower():
-        # Already has ODataV4 in path, find where it ends
         parts = normalized.split("/")
         for i, p in enumerate(parts):
             if p.lower() == "odatav4":
                 return "/".join(parts[:i+1])
     return f"{normalized}/ODataV4"
 
-
-def _oauth_company_root(base_url: str, company_name: str) -> str:
-    company_encoded = quote(company_name, safe="")
-    return f"{_normalize_odata_root(base_url)}/Company('{company_encoded}')"
-
-
-def fetch_travel_offers(token: str, base_url: str, company_name: str, endpoint: str) -> List[Dict]:
-    url = f"{_oauth_company_root(base_url, company_name)}/{endpoint}"
-    headers = {"Authorization": f"Bearer {token}"}
-    response = requests.get(url, headers=headers, timeout=20)
-    response.raise_for_status()
-    return response.json().get("value", [])
-
-
-def fetch_travel_offer_by_id(token: str, base_url: str, company_name: str, endpoint: str, offer_id: str) -> Optional[Dict]:
-    url = f"{_oauth_company_root(base_url, company_name)}/{endpoint}?$filter=id eq '{offer_id}'"
-    headers = {"Authorization": f"Bearer {token}"}
-    response = requests.get(url, headers=headers, timeout=20)
-    response.raise_for_status()
-    items = response.json().get("value", [])
-    return items[0] if items else None
-
 class BCClient:
+    _instance = None
+
+    def __new__(cls, *args, **kwargs):
+        if not cls._instance:
+            cls._instance = super(BCClient, cls).__new__(cls)
+        return cls._instance
+
     def __init__(self, base_url: Optional[str] = None, company_name: Optional[str] = None):
+        # Prevent re-initialization if already done
+        if hasattr(self, 'initialized'):
+            return
+        
         self.base_url = base_url or os.getenv("BC_BASE_URL", "http://localhost:7048/BC250")
         self.company_name = company_name or os.getenv("BC_COMPANY_NAME", "smart travel agency")
-        self.auth_mode = os.getenv("BC_AUTH", "basic").lower()
+        self.auth_mode = os.getenv("BC_AUTH", "oauth2").lower()
         self.username = os.getenv("BC_USERNAME", "")
         self.password = os.getenv("BC_PASSWORD", "")
+        
+        # OAuth2 Configuration
+        self.tenant_id = os.getenv("AZURE_TENANT_ID")
+        self.client_id = os.getenv("AZURE_CLIENT_ID")
+        self.client_secret = os.getenv("AZURE_CLIENT_SECRET")
+        self.scope = os.getenv("BC_OAUTH_SCOPE", "https://api.businesscentral.dynamics.com/.default")
+        
+        self._token = None
+        self._token_expiry = 0
         self.session = requests.Session()
-        self.session.headers.update({"Content-Type": "application/json"})
+        self.session.headers.update({
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "OData-MaxVersion": "4.0",
+            "OData-Version": "4.0"
+        })
+        self.initialized = True
+
+    def _get_token(self) -> str:
+        """Fetch and cache Azure AD OAuth2 token."""
+        if not all([self.tenant_id, self.client_id, self.client_secret]):
+            raise ValueError("Azure AD OAuth2 credentials (Tenant ID, Client ID, Client Secret) are missing for OAuth2 mode.")
+
+        if self._token and time.time() < self._token_expiry - 60:
+            return self._token
+        
+        token_url = f"https://login.microsoftonline.com/{self.tenant_id}/oauth2/v2.0/token"
+        data = {
+            "grant_type": "client_credentials",
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+            "scope": self.scope,
+        }
+        
+        response = requests.post(token_url, data=data, timeout=10)
+        response.raise_for_status()
+        res_json = response.json()
+        
+        self._token = res_json.get("access_token")
+        self._token_expiry = time.time() + int(res_json.get("expires_in", 3600))
+        return self._token
 
     def _auth(self):
+        """Handle different authentication modes."""
+        if self.auth_mode == "oauth2":
+            return None # Auth handled via headers in _request
         if self.auth_mode == "sspi":
+            if HttpNegotiateAuth is None:
+                raise ImportError("requests-negotiate-sspi is required for SSPI authentication.")
             return HttpNegotiateAuth()
-        if self.auth_mode in ("ntlm", "windows") and HttpNtlmAuth:
-            return HttpNtlmAuth(self.username, self.password)  # type: ignore
+        if self.auth_mode in ("ntlm", "windows"):
+            if HttpNtlmAuth is None:
+                raise ImportError("requests-ntlm is required for NTLM authentication.")
+            return HttpNtlmAuth(self.username, self.password)
         return HTTPBasicAuth(self.username, self.password)
-
-    def _api_root(self) -> str:
-        return _normalize_odata_root(self.base_url)
 
     def _company_root(self) -> str:
         company_encoded = quote(self.company_name, safe="")
-        return f"{self._api_root()}/Company('{company_encoded}')"
+        return f"{_normalize_odata_root(self.base_url)}/Company('{company_encoded}')"
 
-    def travel_services(self) -> List[Dict]:
-        r = self.session.get(f"{self._company_root()}/TravelServiceAPI", auth=self._auth(), timeout=20)
-        r.raise_for_status()
-        return r.json().get("value", [])
+    def _request(self, method: str, endpoint: str, 
+                 params: Optional[Dict[str, Any]] = None, 
+                 json: Optional[Dict[str, Any]] = None, 
+                 top: Optional[int] = None, 
+                 skip: Optional[int] = None, 
+                 filter_str: Optional[str] = None) -> Any:
+        """
+        Centralized request handler with support for multiple auth modes.
+        """
+        url = f"{self._company_root()}/{endpoint}"
+        
+        # Build OData query parameters
+        odata_params = {}
+        if top is not None: odata_params["$top"] = top
+        if skip is not None: odata_params["$skip"] = skip
+        if filter_str: odata_params["$filter"] = filter_str
+        
+        if params:
+            odata_params.update(params)
 
-    def travel_client(self, client_no: str) -> Optional[Dict]:
-        url = f"{self._company_root()}/TravelClientAPI?$filter=no eq '{client_no}'"
-        r = self.session.get(url, auth=self._auth(), timeout=20)
-        r.raise_for_status()
-        arr = r.json().get("value", [])
-        return arr[0] if arr else None
-
-    def reservations_for_client(self, client_no: str) -> List[Dict]:
-        url = f"{self._company_root()}/TravelReservationAPI?$filter=clientNo eq '{client_no}'"
-        r = self.session.get(url, auth=self._auth(), timeout=20)
-        r.raise_for_status()
-        return r.json().get("value", [])
-
-    def reservation(self, reservation_no: str) -> Optional[Dict]:
-        url = f"{self._company_root()}/TravelReservationAPI?$filter=reservationNo eq '{reservation_no}'"
-        r = self.session.get(url, auth=self._auth(), timeout=20)
-        r.raise_for_status()
-        arr = r.json().get("value", [])
-        return arr[0] if arr else None
-
-    def create_travel_client(self, client_data: Dict) -> Dict:
-        """Create a new client in Business Central."""
-        url = f"{self._company_root()}/TravelClientAPI"
-        r = self.session.post(url, auth=self._auth(), json=client_data, timeout=20)
+        # Handle Auth
+        request_kwargs = {"params": odata_params, "json": json, "timeout": 20}
+        
+        if self.auth_mode == "oauth2":
+            headers = self.session.headers.copy()
+            headers["Authorization"] = f"Bearer {self._get_token()}"
+            request_kwargs["headers"] = headers
+        else:
+            request_kwargs["auth"] = self._auth()
+        
         try:
-            r.raise_for_status()
-        except requests.exceptions.HTTPError as e:
-            # Provide more detailed OData error if available
-            try:
-                odata_error = r.json().get("error", {}).get("message", str(e))
-                raise Exception(odata_error)
-            except Exception:
-                raise e
-        # Normalize keys to lowercase for the frontend
-        data = r.json()
+            resp = self.session.request(method=method, url=url, **request_kwargs)
+            
+            if not resp.ok:
+                # Parse Business Central specific error message
+                try:
+                    error_data = resp.json()
+                    bc_error = error_data.get("error", {}).get("message", "Unknown Business Central error")
+                    raise Exception(f"BC Error ({resp.status_code}): {bc_error}")
+                except (ValueError, KeyError):
+                    resp.raise_for_status()
+            
+            if resp.status_code == 204: # No content
+                return {}
+                
+            return resp.json()
+        except requests.exceptions.RequestException as e:
+            raise Exception(f"Connection to Business Central failed: {str(e)}")
+
+    # --- Standardized CRUD Operations ---
+
+    def get_list(self, endpoint: str, top: int = 20, skip: int = 0, filter_str: str = "") -> List[Dict]:
+        data = self._request("GET", endpoint, top=top, skip=skip, filter_str=filter_str)
+        return [{k.lower(): v for k, v in item.items()} for item in data.get("value", [])]
+
+    def get_one(self, endpoint: str, entity_id: str, id_field: str = "id") -> Optional[Dict]:
+        filter_str = f"{id_field} eq '{entity_id}'"
+        data = self._request("GET", endpoint, filter_str=filter_str)
+        items = data.get("value", [])
+        return {k.lower(): v for k, v in items[0].items()} if items else None
+
+    def create(self, endpoint: str, payload: Dict) -> Dict:
+        """POST without ID (letting BC No. Series handle it)."""
+        data = self._request("POST", endpoint, json=payload)
         return {k.lower(): v for k, v in data.items()}
 
-    def travel_clients(self) -> List[Dict]:
-        """Fetch all clients from Business Central."""
-        url = f"{self._company_root()}/TravelClientAPI"
-        r = self.session.get(url, auth=self._auth(), timeout=20)
-        r.raise_for_status()
-        values = r.json().get("value", [])
-        # Normalize keys to lowercase for the frontend
-        return [{k.lower(): v for k, v in item.items()} for item in values]
+    def update(self, endpoint: str, entity_id: str, payload: Dict, id_field: str = "id") -> Dict:
+        url_with_key = f"{endpoint}('{entity_id}')"
+        data = self._request("PATCH", url_with_key, json=payload)
+        return {k.lower(): v for k, v in data.items()}
 
-    def create_travel_booking(self, booking_data: Dict) -> Dict:
-        url = f"{self._company_root()}/TravelBookingAPI"
-        r = self.session.post(url, auth=self._auth(), json=booking_data, timeout=20)
-        r.raise_for_status()
-        return {k.lower(): v for k, v in r.json().items()}
+    def delete(self, endpoint: str, entity_id: str) -> bool:
+        url_with_key = f"{endpoint}('{entity_id}')"
+        self._request("DELETE", url_with_key)
+        return True
 
-    def travel_bookings(self) -> List[Dict]:
-        url = f"{self._company_root()}/TravelBookingAPI"
-        r = self.session.get(url, auth=self._auth(), timeout=20)
-        r.raise_for_status()
-        return [{k.lower(): v for k, v in item.items()} for item in r.json().get("value", [])]
+    # --- Financial Dashboard Helpers ---
+    def get_financial_summary(self) -> Dict:
+        # Fetching basic summary for Dashboard
+        payments = self.get_list("TravelPaymentAPI", top=100)
+        expenses = self.get_list("TravelExpenseAPI", top=100)
+        total_revenue = sum(p.get("amount", 0) for p in payments)
+        total_expenses = sum(e.get("amount", 0) for e in expenses)
+        return {
+            "total_revenue": total_revenue,
+            "total_expenses": total_expenses,
+            "net_profit": total_revenue - total_expenses
+        }
 
-    def create_travel_payment(self, payment_data: Dict) -> Dict:
-        url = f"{self._company_root()}/TravelPaymentAPI"
-        r = self.session.post(url, auth=self._auth(), json=payment_data, timeout=20)
-        r.raise_for_status()
-        return {k.lower(): v for k, v in r.json().items()}
-
-    def travel_payments(self) -> List[Dict]:
-        url = f"{self._company_root()}/TravelPaymentAPI"
-        r = self.session.get(url, auth=self._auth(), timeout=20)
-        r.raise_for_status()
-        return [{k.lower(): v for k, v in item.items()} for item in r.json().get("value", [])]
-
-    def create_travel_expense(self, expense_data: Dict) -> Dict:
-        url = f"{self._company_root()}/TravelExpenseAPI"
-        r = self.session.post(url, auth=self._auth(), json=expense_data, timeout=20)
-        r.raise_for_status()
-        return {k.lower(): v for k, v in r.json().items()}
-
-    def travel_expenses(self) -> List[Dict]:
-        url = f"{self._company_root()}/TravelExpenseAPI"
-        r = self.session.get(url, auth=self._auth(), timeout=20)
-        r.raise_for_status()
-        return [{k.lower(): v for k, v in item.items()} for item in r.json().get("value", [])]

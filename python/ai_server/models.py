@@ -4,12 +4,16 @@ from pydantic import BaseModel, Field
 
 
 class Client(BaseModel):
-    no: str = Field(..., description="Client unique identifier")
+    id: Optional[str] = Field(None, alias="no", description="Client unique identifier (assigned by BC)")
     name: str = Field(..., description="Client full name")
     email: Optional[str] = Field(None, description="Client email")
     phone: Optional[str] = Field(None, description="Client phone number")
     country: Optional[str] = Field(None, description="Client country")
     notes: Optional[str] = Field(None, description="Additional notes")
+    preferences: Optional[str] = Field(None, description="Client travel preferences")
+
+    class Config:
+        populate_by_name = True
 
 
 class ClientCreate(BaseModel):
@@ -21,11 +25,11 @@ class ClientCreate(BaseModel):
 
 
 class Booking(BaseModel):
-    bookingId: str
-    clientNo: str
-    tripName: str
-    startDate: date
-    endDate: date
+    bookingid: Optional[str] = None
+    clientno: str
+    tripname: str
+    startdate: date
+    enddate: date
     amount: float
     notes: Optional[str] = None
 
@@ -40,9 +44,9 @@ class BookingCreate(BaseModel):
 
 
 class Payment(BaseModel):
-    paymentId: str
-    clientNo: str
-    bookingId: str
+    paymentid: Optional[str] = None
+    clientno: str
+    bookingid: str
     amount: float
     method: str  # cash, card, transfer
     date: date
@@ -57,7 +61,7 @@ class PaymentCreate(BaseModel):
 
 
 class Expense(BaseModel):
-    expenseId: str
+    expenseid: Optional[str] = None
     type: str  # Hotel, Transport, etc.
     amount: float
     date: date
@@ -72,35 +76,23 @@ class ExpenseCreate(BaseModel):
 
 
 class TravelService(BaseModel):
-    code: Optional[str] = Field(None, description="Service code")
-    name: Optional[str] = Field(None, description="Service name")
-    destination: Optional[str] = Field(None, description="Destination location")
-    type: Optional[str] = Field(None, alias="serviceType", description="Service type")
-    price: Optional[float] = Field(None, description="Price")
-    currency: Optional[str] = Field(None, description="Currency code")
-    latitude: Optional[float] = Field(None, description="GPS latitude")
-    longitude: Optional[float] = Field(None, description="GPS longitude")
-    description: Optional[str] = Field(None, description="Service description")
-
-    class Config:
-        populate_by_name = True
+    code: str
+    name: str
+    destination: Optional[str] = None
+    type: Optional[str] = None
+    price: Optional[float] = None
+    currency: Optional[str] = None
+    latitude: Optional[float] = 0.0
+    longitude: Optional[float] = 0.0
+    description: Optional[str] = None
 
 
 class Reservation(BaseModel):
-    reservation_no: str = Field(..., alias="reservationNo", description="Reservation number")
-    client_id: str = Field(..., alias="clientId", description="Client ID")
-    service_code: Optional[str] = Field(None, alias="serviceCode", description="Service code")
-    reservation_date: Optional[date] = Field(None, alias="reservationDate", description="Reservation date")
-    status: Optional[str] = Field(None, description="Reservation status")
+    reservation_no: str = Field(..., alias="reservationNo")
+    status: Optional[str] = None
 
     class Config:
         populate_by_name = True
-
-
-class BCIngestPayload(BaseModel):
-    client: Client
-    reservation: Reservation
-    services: List[TravelService]
 
 
 class ItineraryItem(BaseModel):
@@ -108,8 +100,8 @@ class ItineraryItem(BaseModel):
     title: str
     description: str
     location: Optional[str] = Field(None, description="Place name")
-    latitude: float
-    longitude: float
+    latitude: float = 0.0
+    longitude: float = 0.0
     tips: Optional[str] = Field(None, description="Local tips")
 
 
@@ -122,13 +114,16 @@ class ItineraryDay(BaseModel):
 class GenerateRequest(BaseModel):
     client: Client
     reservation: Reservation
-    services: List[TravelService] = Field(default_factory=list)
-    days: Optional[int] = Field(None, description="Number of days for itinerary")
+    services: List[TravelService] = []
+    days: Optional[int] = None
+    budget: Optional[float] = None
+    theme: Optional[str] = "Adventure"
+    preferences: Optional[str] = None
 
 
 class GenerateResponse(BaseModel):
-    client_id: str = Field(..., alias="clientId")
-    reservation_no: str = Field(..., alias="reservationNo")
+    client_id: Optional[str] = Field(None, alias="clientId")
+    reservation_no: Optional[str] = Field(None, alias="reservationNo")
     title: Optional[str] = Field(None, description="Itinerary Title")
     summary: Optional[str] = Field(None, description="Brief overview")
     days: List[ItineraryDay]
@@ -140,14 +135,18 @@ class GenerateResponse(BaseModel):
 
 
 class TravelOffer(BaseModel):
-    id: str = Field(..., description="Offer unique identifier")
-    title: str = Field(..., description="Offer title")
-    destination: Optional[str] = Field(None, description="Offer destination")
-    summary: Optional[str] = Field(None, description="Short summary")
-    duration_days: Optional[int] = Field(None, description="Duration in days")
-    price: Optional[float] = Field(None, description="Base price")
-    currency: Optional[str] = Field(None, description="Currency code")
-    highlights: List[str] = Field(default_factory=list, description="Key highlights")
+    id: str
+    title: str
+    destination: Optional[str] = None
+    summary: Optional[str] = None
+    duration_days: Optional[int] = None
+    price: Optional[float] = None
+    currency: Optional[str] = None
+    highlights: List[str] = []
+
+
+class SyncOffersResponse(BaseModel):
+    offers: List[TravelOffer]
 
 
 class GenerateItineraryRequest(BaseModel):
@@ -158,7 +157,3 @@ class PremiumItineraryResponse(BaseModel):
     offer: TravelOffer
     plan: GenerateResponse
     source: str
-
-
-class SyncOffersResponse(BaseModel):
-    offers: List[TravelOffer]

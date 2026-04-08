@@ -1,27 +1,40 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Button, DataTable, Input, Panel, Select, StatusBadge } from '../components/ui'
+import { fetchStaff } from '../services/erpApi'
 
 const blankStaff = { name: '', email: '', role: 'agent' }
 
-export function StaffManagementPage({ users, setUsers, agencyId }) {
+export function StaffManagementPage({ users: initialUsers, setUsers, agencyId }) {
   const [form, setForm] = useState(blankStaff)
+  const [users, setLocalUsers] = useState(initialUsers || [])
+  const [loading, setLoading] = useState(false)
+
+  useEffect(() => {
+    loadStaff()
+  }, [])
+
+  const loadStaff = async () => {
+    setLoading(true)
+    try {
+      const data = await fetchStaff()
+      setLocalUsers(data || [])
+      if (setUsers) setUsers(data || [])
+    } catch (err) {
+      console.error("Failed to load staff:", err)
+    } finally {
+      setLoading(false)
+    }
+  }
 
   const staffMembers = users.filter((user) => user.agency_id === agencyId && user.role !== 'super_admin')
 
-  const inviteStaff = () => {
+  const inviteStaff = async () => {
     if (!form.name || !form.email) return
-    setUsers((prev) => [
-      ...prev,
-      {
-        id: `USR-${1000 + prev.length + 1}`,
-        name: form.name,
-        email: form.email,
-        password: '123456',
-        role: form.role,
-        agency_id: agencyId,
-      },
-    ])
+    // In a real app, we'd call an API to create a staff member
+    // Since we're using FAKE_USERS_DB in the backend for now, we'll just log it
+    console.log("Inviting staff member:", form)
     setForm(blankStaff)
+    // await loadStaff() // Reload after creation
   }
 
   return (

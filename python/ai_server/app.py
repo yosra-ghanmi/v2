@@ -1,60 +1,51 @@
 import os
 import logging
-import time
-from datetime import date
-from typing import List, Optional
-from fastapi import FastAPI, HTTPException, Request
+from datetime import datetime, timedelta
+from typing import List, Optional, Dict, Any
+from fastapi import FastAPI, HTTPException, Request, Depends, Query, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from jose import JWTError, jwt
+from passlib.context import CryptContext
+from cachetools import TTLCache
 from models import (
-    BCIngestPayload,
-    GenerateRequest,
-    GenerateResponse,
-    Client,
     ClientCreate,
-    Booking,
     BookingCreate,
-    Payment,
     PaymentCreate,
-    Expense,
     ExpenseCreate,
-    TravelService,
-    Reservation,
     TravelOffer,
     SyncOffersResponse,
-    GenerateItineraryRequest,
-    PremiumItineraryResponse,
+    GenerateRequest,
+    GenerateResponse,
 )
+from bc_client import BCClient
 from ai import generate_itinerary
-from bc_client import BCClient, get_azure_ad_token, fetch_travel_offers, fetch_travel_offer_by_id
 from dotenv import load_dotenv
 
+# --- CONFIGURATION ---
+load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
-load_dotenv(os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env"))
+# Security Config
+SECRET_KEY = os.getenv("JWT_SECRET_KEY", "your-very-secret-key-for-production")
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
-# Validate AI provider configuration at startup
-AI_PROVIDER = os.getenv("AI_PROVIDER", "").lower()
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+# Mock User Database for Demo (In Production, use Business Central or a separate DB)
+FAKE_USERS_DB = {
+    "admin": {"username": "admin", "password_hash": "$2b$12$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6L2eK3001v6E1V1u", "role": "Admin"},
+    "agent": {"username": "agent", "password_hash": "$2b$12$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6L2eK3001v6E1V1u", "role": "Agent"},
+}
 
-if AI_PROVIDER == "openai" and not OPENAI_API_KEY:
-    logger.warning("AI_PROVIDER is set to 'openai' but OPENAI_API_KEY is not configured!")
-elif AI_PROVIDER == "gemini" and not GEMINI_API_KEY:
-    logger.warning("AI_PROVIDER is set to 'gemini' but GEMINI_API_KEY is not configured!")
-elif AI_PROVIDER and AI_PROVIDER not in ("openai", "gemini"):
-    logger.warning(f"Unknown AI_PROVIDER '{AI_PROVIDER}'. Expected 'openai' or 'gemini'.")
-elif not AI_PROVIDER:
-    logger.info("No AI_PROVIDER configured. Using fallback static itinerary generation.")
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="token")
 
-app = FastAPI(
-    title="ERP-AI Integration",
-    description="AI-powered itinerary generation for Travel Agency ERP",
-    version="1.0.0"
-)
+# Cache (In-memory, 10 mins TTL)
+offer_cache = TTLCache(maxsize=100, ttl=600)
+
+app = FastAPI(title="ERP-AI Integration", version="2.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -64,73 +55,113 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-static_dir = os.path.join(os.path.dirname(__file__), "static")
-if os.path.isdir(static_dir):
-    app.mount("/static", StaticFiles(directory=static_dir, html=True), name="static")
+bc_client = BCClient()
 
+# --- AUTH HELPERS ---
 
-@app.get("/")
-def root():
-    return RedirectResponse(url="/static/map.html")
+def get_user(username: str):
+    return FAKE_USERS_DB.get(username)
 
+def create_access_token(data: dict):
+    to_encode = data.copy()
+    expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
-@app.get("/health")
-def health_check():
-    return {"status": "healthy", "service": "ERP-AI Integration"}
+async def get_current_user(token: str = Depends(oauth2_scheme)):
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username: str = payload.get("sub")
+        role: str = payload.get("role")
+        if username is None or role is None:
+            raise credentials_exception
+        return {"username": username, "role": role}
+    except JWTError:
+        raise credentials_exception
 
+def check_role(required_roles: List[str]):
+    async def role_checker(current_user: Dict = Depends(get_current_user)):
+        if current_user["role"] not in required_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Operation not permitted for role: {current_user['role']}"
+            )
+        return current_user
+    return role_checker
 
-# --- CLIENTS ---
+# --- AUTH ENDPOINTS ---
+
+@app.post("/token")
+async def login(form_data: OAuth2PasswordRequestForm = Depends()):
+    user = get_user(form_data.username)
+    if not user or not pwd_context.verify(form_data.password, user["password_hash"]):
+        raise HTTPException(status_code=400, detail="Incorrect username or password")
+    
+    access_token = create_access_token(data={"sub": user["username"], "role": user["role"]})
+    return {"access_token": access_token, "token_type": "bearer", "role": user["role"]}
+
+# --- PROTECTED ERP ENDPOINTS ---
 
 @app.get("/api/clients")
-def get_clients(company_name: str | None = None):
+async def get_clients(
+    top: int = Query(20, ge=1),
+    skip: int = Query(0, ge=0),
+    user: Dict = Depends(check_role(["Admin", "Agent"]))
+):
     try:
-        bc = BCClient(company_name=company_name)
-        clients = bc.travel_clients()
+        # Note: BC Travel Client table doesn't have 'blocked' or 'agency_id' yet
+        # If you add them to AL, you can enable filtering here
+        filter_str = ""
+            
+        clients = bc_client.get_list("TravelClientAPI", top=top, skip=skip, filter_str=filter_str)
         return {"clients": clients}
     except Exception as e:
         logger.error(f"Error fetching clients: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-
 @app.post("/api/clients")
-def create_client(client: ClientCreate, company_name: str | None = None):
+async def create_client(
+    client: ClientCreate,
+    user: Dict = Depends(check_role(["Admin"]))
+):
     try:
-        bc = BCClient(company_name=company_name)
-        client_no = f"CL-{int(time.time())}"
+        # NOTICE: No ID generation in Python. BC No. Series handles it.
         payload = {
-            "no": client_no,
             "name": client.name,
             "email": client.email,
             "phone": client.phone,
             "country": client.country,
             "notes": client.notes
         }
-        return bc.create_travel_client(payload)
+        return bc_client.create("TravelClientAPI", payload)
     except Exception as e:
-        logger.error(f"Error creating client in BC: {e}")
+        logger.error(f"Error creating client: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
-
-# --- BOOKINGS ---
 
 @app.get("/api/bookings")
-def get_bookings(company_name: str | None = None):
+async def get_bookings(
+    top: int = Query(20),
+    skip: int = Query(0),
+    user: Dict = Depends(check_role(["Admin", "Agent"]))
+):
     try:
-        bc = BCClient(company_name=company_name)
-        bookings = bc.travel_bookings()
+        bookings = bc_client.get_list("TravelBookingAPI", top=top, skip=skip)
         return {"bookings": bookings}
     except Exception as e:
-        logger.error(f"Error fetching bookings: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-
 @app.post("/api/bookings")
-def create_booking(booking: BookingCreate, company_name: str | None = None):
+async def create_booking(
+    booking: BookingCreate,
+    user: Dict = Depends(check_role(["Admin", "Agent"]))
+):
     try:
-        bc = BCClient(company_name=company_name)
-        booking_id = f"BK-{int(time.time())}"
         payload = {
-            "bookingId": booking_id,
             "clientNo": booking.clientNo,
             "tripName": booking.tripName,
             "startDate": booking.startDate.isoformat(),
@@ -138,137 +169,173 @@ def create_booking(booking: BookingCreate, company_name: str | None = None):
             "amount": booking.amount,
             "notes": booking.notes
         }
-        return bc.create_travel_booking(payload)
+        return bc_client.create("TravelBookingAPI", payload)
     except Exception as e:
-        logger.error(f"Error creating booking in BC: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+# --- INVOICING & QUOTES ---
+
+@app.get("/api/quotes")
+async def get_quotes(top: int = 20, skip: int = 0, user: Dict = Depends(check_role(["Admin", "Agent", "Accountant"]))):
+    try:
+        return {"quotes": bc_client.get_list("TravelQuoteAPI", top=top, skip=skip)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/api/quotes")
+async def create_quote(payload: Dict, user: Dict = Depends(check_role(["Admin", "Agent"]))):
+    try:
+        return bc_client.create("TravelQuoteAPI", payload)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/invoices")
+async def get_invoices(top: int = 20, skip: int = 0, user: Dict = Depends(check_role(["Admin", "Accountant"]))):
+    try:
+        return {"invoices": bc_client.get_list("TravelInvoiceAPI", top=top, skip=skip)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+# --- INVENTORY & SERVICES ---
+
+@app.get("/api/services")
+async def get_services(top: int = 50, skip: int = 0, user: Dict = Depends(get_current_user)):
+    try:
+        return {"services": bc_client.get_list("TravelServiceAPI", top=top, skip=skip)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.patch("/api/services/{service_id}")
+async def update_service(service_id: str, payload: Dict, user: Dict = Depends(check_role(["Admin"]))):
+    try:
+        return bc_client.update("TravelServiceAPI", service_id, payload)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 # --- PAYMENTS ---
 
 @app.get("/api/payments")
-def get_payments(company_name: str | None = None):
+async def get_payments(
+    top: int = Query(20),
+    skip: int = Query(0),
+    user: Dict = Depends(check_role(["Admin", "Agent", "Accountant"]))
+):
     try:
-        bc = BCClient(company_name=company_name)
-        payments = bc.travel_payments()
+        payments = bc_client.get_list("TravelPaymentAPI", top=top, skip=skip)
         return {"payments": payments}
     except Exception as e:
-        logger.error(f"Error fetching payments: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-
 @app.post("/api/payments")
-def create_payment(payment: PaymentCreate, company_name: str | None = None):
+async def create_payment(
+    payment: PaymentCreate,
+    user: Dict = Depends(check_role(["Admin", "Agent"]))
+):
     try:
-        bc = BCClient(company_name=company_name)
-        payment_id = f"PAY-{int(time.time())}"
         payload = {
-            "paymentId": payment_id,
             "clientNo": payment.clientNo,
             "bookingId": payment.bookingId,
             "amount": payment.amount,
             "method": payment.method,
             "date": payment.date.isoformat()
         }
-        return bc.create_travel_payment(payload)
+        return bc_client.create("TravelPaymentAPI", payload)
     except Exception as e:
-        logger.error(f"Error creating payment in BC: {e}")
         raise HTTPException(status_code=500, detail=str(e))
-
 
 # --- EXPENSES ---
 
 @app.get("/api/expenses")
-def get_expenses(company_name: str | None = None):
+async def get_expenses(
+    top: int = Query(20),
+    skip: int = Query(0),
+    user: Dict = Depends(check_role(["Admin", "Accountant"]))
+):
     try:
-        bc = BCClient(company_name=company_name)
-        expenses = bc.travel_expenses()
+        expenses = bc_client.get_list("TravelExpenseAPI", top=top, skip=skip)
         return {"expenses": expenses}
     except Exception as e:
-        logger.error(f"Error fetching expenses: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
-
 @app.post("/api/expenses")
-def create_expense(expense: ExpenseCreate, company_name: str | None = None):
+async def create_expense(
+    expense: ExpenseCreate,
+    user: Dict = Depends(check_role(["Admin", "Agent", "Accountant"]))
+):
     try:
-        bc = BCClient(company_name=company_name)
-        expense_id = f"EXP-{int(time.time())}"
         payload = {
-            "expenseId": expense_id,
             "type": expense.type,
             "amount": expense.amount,
             "date": expense.date.isoformat(),
             "description": expense.description
         }
-        return bc.create_travel_expense(payload)
+        return bc_client.create("TravelExpenseAPI", payload)
     except Exception as e:
-        logger.error(f"Error creating expense in BC: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+# --- FINANCIAL DASHBOARD ---
 
-# --- AI ITINERARY ---
-
-@app.post("/generate", response_model=GenerateResponse)
-def generate(req: GenerateRequest):
-    logger.info(f"Generate itinerary for client: {req.client.no}")
+@app.get("/api/financial/summary")
+async def get_financial_summary(user: Dict = Depends(check_role(["Admin", "Accountant"]))):
     try:
-        result = generate_itinerary(req)
-        return result
+        return bc_client.get_financial_summary()
     except Exception as e:
-        logger.error(f"Error generating itinerary: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+# --- STAFF MANAGEMENT ---
+
+@app.get("/api/staff")
+async def get_staff(user: Dict = Depends(check_role(["Admin"]))):
+    # In a real app, this would fetch from a 'Staff' table in BC or a separate DB
+    return {"staff": list(FAKE_USERS_DB.values())}
+
+# --- CACHED ENDPOINTS ---
 
 @app.get("/api/sync-offers", response_model=SyncOffersResponse)
-def sync_offers():
-    tenant_id = os.getenv("AZURE_TENANT_ID", "")
-    client_id = os.getenv("AZURE_CLIENT_ID", "")
-    client_secret = os.getenv("AZURE_CLIENT_SECRET", "")
-    scope = os.getenv("BC_OAUTH_SCOPE", "https://api.businesscentral.dynamics.com/.default")
-    base_url = os.getenv("BC_OAUTH_BASE_URL", "")
-    company_name = os.getenv("BC_COMPANY_NAME", "smart travel agency")
-    endpoint = os.getenv("BC_TRAVEL_OFFERS_ENDPOINT", "TravelOfferAPI")
-    
-    if not tenant_id or not client_id or not client_secret or not base_url:
-        # Fallback for demo if no OAuth config
-        return SyncOffersResponse(offers=[])
+async def sync_offers():
+    # Check Cache first
+    if "offers" in offer_cache:
+        logger.info("Serving offers from cache")
+        return SyncOffersResponse(offers=offer_cache["offers"])
+
+    try:
+        endpoint = os.getenv("BC_TRAVEL_OFFERS_ENDPOINT", "TravelOfferAPI")
+        raw_offers = bc_client.get_list(endpoint, top=50)
         
-    token = get_azure_ad_token(tenant_id, client_id, client_secret, scope)
-    raw_offers = fetch_travel_offers(token, base_url, company_name, endpoint)
-    offers = []
-    for raw in raw_offers:
-        offers.append(TravelOffer(
-            id=str(raw.get("id") or raw.get("no")),
-            title=raw.get("title") or "Travel Offer",
-            destination=raw.get("destination"),
-            summary=raw.get("summary"),
-            duration_days=raw.get("durationDays"),
-            price=raw.get("price"),
-            currency=raw.get("currencyCode"),
-            highlights=[]
-        ))
-    return SyncOffersResponse(offers=offers)
+        offers = []
+        for raw in raw_offers:
+            offers.append(TravelOffer(
+                id=str(raw.get("id") or raw.get("no")),
+                title=raw.get("title") or "Travel Offer",
+                destination=raw.get("destination"),
+                summary=raw.get("summary"),
+                duration_days=raw.get("durationdays"),
+                price=raw.get("price"),
+                currency=raw.get("currencycode"),
+                highlights=[]
+            ))
+        
+        offer_cache["offers"] = offers
+        return SyncOffersResponse(offers=offers)
+    except Exception as e:
+        logger.error(f"Error syncing offers: {e}")
+        return SyncOffersResponse(offers=[])
 
+@app.post("/api/generate-itinerary", response_model=GenerateResponse)
+async def generate_itinerary_api(req: GenerateRequest, user: Dict = Depends(check_role(["Admin", "Agent"]))):
+    try:
+        return generate_itinerary(req)
+    except Exception as e:
+        logger.error(f"Error in generate_itinerary_api: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
-@app.post("/api/generate-itinerary", response_model=PremiumItineraryResponse)
-def generate_itinerary_from_offer(payload: GenerateItineraryRequest):
-    # This is a simplified version for the integration
-    # In a real app, you'd fetch the offer details and call generate_itinerary
-    dummy_offer = TravelOffer(id=payload.travel_offer_id, title="Trip", highlights=[])
-    dummy_plan = GenerateResponse(
-        clientId="N/A", 
-        reservationNo="N/A", 
-        days=[], 
-        source="fallback"
-    )
-    return PremiumItineraryResponse(offer=dummy_offer, plan=dummy_plan, source="mock")
-
+# --- EXCEPTION HANDLING ---
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.error(f"Unhandled error: {exc}")
     return JSONResponse(
         status_code=500,
-        content={"message": "Internal server error", "detail": str(exc)},
+        content={"message": "System Error", "detail": str(exc)},
     )
+
