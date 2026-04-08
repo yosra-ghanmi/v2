@@ -275,8 +275,29 @@ async def create_expense(
 
 # --- FINANCIAL DASHBOARD ---
 
+<<<<<<< HEAD
 @app.get("/api/financial/summary")
 async def get_financial_summary(user: Dict = Depends(check_role(["Admin", "Accountant"]))):
+=======
+# --- SERVICES ---
+
+@app.get("/api/services")
+def get_services(company_name: str | None = None):
+    try:
+        bc = BCClient(company_name=company_name)
+        services = bc.travel_services()
+        return {"services": services}
+    except Exception as e:
+        logger.error(f"Error fetching services: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# --- AI ITINERARY ---
+
+@app.post("/generate", response_model=GenerateResponse)
+def generate(req: GenerateRequest):
+    logger.info(f"Generate itinerary for client: {req.client.no}")
+>>>>>>> e174f9fb38b67c6127b32fa476cf9c9a777a50fe
     try:
         return bc_client.get_financial_summary()
     except Exception as e:

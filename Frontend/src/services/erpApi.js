@@ -154,6 +154,7 @@ export const createExpense = async (expenseData) => {
   return data
 }
 
+<<<<<<< HEAD
 export const syncOffers = async () => {
   const { data } = await api.get('/api/sync-offers')
   return data.offers
@@ -169,4 +170,10 @@ export const fetchStaff = async () => {
 export const fetchFinancialSummary = async () => {
   const { data } = await api.get('/api/financial/summary')
   return data
+=======
+// Services
+export const fetchServices = async () => {
+  const { data } = await api.get('/api/services')
+  return data.services
+>>>>>>> e174f9fb38b67c6127b32fa476cf9c9a777a50fe
 }

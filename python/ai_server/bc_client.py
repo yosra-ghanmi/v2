@@ -36,11 +36,15 @@ class BCClient:
         return cls._instance
 
     def __init__(self, base_url: Optional[str] = None, company_name: Optional[str] = None):
+<<<<<<< HEAD
         # Prevent re-initialization if already done
         if hasattr(self, 'initialized'):
             return
         
         self.base_url = base_url or os.getenv("BC_BASE_URL", "http://localhost:7048/BC250")
+=======
+        self.base_url = base_url or os.getenv("BC_BASE_URL", "http://saif-pc:7049/BC250")
+>>>>>>> e174f9fb38b67c6127b32fa476cf9c9a777a50fe
         self.company_name = company_name or os.getenv("BC_COMPANY_NAME", "smart travel agency")
         self.auth_mode = os.getenv("BC_AUTH", "oauth2").lower()
         self.username = os.getenv("BC_USERNAME", "")
@@ -105,6 +109,7 @@ class BCClient:
         company_encoded = quote(self.company_name, safe="")
         return f"{_normalize_odata_root(self.base_url)}/Company('{company_encoded}')"
 
+<<<<<<< HEAD
     def _request(self, method: str, endpoint: str, 
                  params: Optional[Dict[str, Any]] = None, 
                  json: Optional[Dict[str, Any]] = None, 
@@ -124,6 +129,12 @@ class BCClient:
         
         if params:
             odata_params.update(params)
+=======
+    def travel_services(self) -> List[Dict]:
+        r = self.session.get(f"{self._company_root()}/TravelServiceAPI", auth=self._auth(), timeout=20)
+        r.raise_for_status()
+        return [{k.lower(): v for k, v in item.items()} for item in r.json().get("value", [])]
+>>>>>>> e174f9fb38b67c6127b32fa476cf9c9a777a50fe
 
         # Handle Auth
         request_kwargs = {"params": odata_params, "json": json, "timeout": 20}
